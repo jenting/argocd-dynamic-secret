@@ -47,7 +47,7 @@ services:
 
   # ── Lightweight Kubernetes (hosts ArgoCD) ────────────────────────────────────
   k3s:
-    image: rancher/k3s:v1.28.5-k3s1
+    image: rancher/k3s:v1.37.4-k3s1
     container_name: k3s
     hostname: k3s
     privileged: true
