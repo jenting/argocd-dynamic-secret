@@ -74,7 +74,7 @@ services:
 
   # ── One-time setup ────────────────────────────────────────────────────────────
   setup:
-    image: alpine:3.19
+    image: alpine:3.25
     container_name: setup
     depends_on:
       vault:
@@ -108,7 +108,7 @@ services:
   #   2. Read Vault KV  → ArgoCD API token (the dynamic secret)
   #   3. Call ArgoCD    → create / update / sync / delete application
   client:
-    image: alpine:3.19
+    image: alpine:3.25
     container_name: client
     depends_on:
       setup:
