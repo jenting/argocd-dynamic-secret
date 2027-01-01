@@ -4,12 +4,12 @@
 # Steps:
 #   1. Create the 'argocd' namespace
 #   2. Apply the upstream ArgoCD install manifest
-#   3. Wait for argocd-server deployment to become ready
-#   4. Patch argocd-server to run --insecure (plain HTTP for the PoC)
+#   3. Configure argocd-server for plain HTTP and make 'vault' resolvable in its pod
+#   4. Wait for ArgoCD to become ready
 #   5. Create a NodePort service so the ArgoCD UI is reachable on host port 8080
 set -e
 
-ARGOCD_VERSION="${ARGOCD_VERSION:-v2.9.3}"
+ARGOCD_VERSION="${ARGOCD_VERSION:-v3.6.7}"
 ARGOCD_NAMESPACE="${ARGOCD_NAMESPACE:-argocd}"
 ARGOCD_NODEPORT="${ARGOCD_NODEPORT:-30080}"
 SETUP_OUTPUT="${SETUP_OUTPUT:-/setup-output}"
@@ -22,35 +22,37 @@ kubectl create namespace "${ARGOCD_NAMESPACE}" --dry-run=client -o yaml | kubect
 
 # ── 2. ArgoCD manifests ───────────────────────────────────────────────────────
 echo "    Downloading and applying install.yaml (this may take a moment)..."
-curl -sSLo /tmp/argocd-install.yaml "${MANIFEST_URL}"
-kubectl apply -n "${ARGOCD_NAMESPACE}" -f /tmp/argocd-install.yaml
+curl -fsSLo /tmp/argocd-install.yaml "${MANIFEST_URL}"
+# Server-side apply: the ApplicationSet CRD is too large for client-side apply
+kubectl apply --server-side --force-conflicts \
+  -n "${ARGOCD_NAMESPACE}" -f /tmp/argocd-install.yaml
 
-# ── 3. Wait for pods ──────────────────────────────────────────────────────────
-echo "    Waiting for ArgoCD server deployment..."
-kubectl rollout status deployment/argocd-server \
+# ── 3. Configure argocd-server ────────────────────────────────────────────────
+# Serve plain HTTP (PoC only)
+kubectl patch configmap argocd-cmd-params-cm \
   -n "${ARGOCD_NAMESPACE}" \
-  --timeout=300s
+  --type merge \
+  -p '{"data": {"server.insecure": "true"}}'
 
-echo "    Waiting for all ArgoCD pods to be Ready..."
-kubectl wait pod \
-  --namespace="${ARGOCD_NAMESPACE}" \
-  --for=condition=Ready \
-  --selector=app.kubernetes.io/part-of=argocd \
-  --timeout=300s
-
-# ── 4. Run argocd-server in --insecure mode (HTTP) ───────────────────────────
+# Pods use the cluster DNS, which does not know docker compose service names.
+# argocd-server must reach Vault to verify ID tokens, so map the name to its IP.
+VAULT_HOST=$(echo "${VAULT_ADDR:-http://vault:8200}" | sed -E 's|^https?://([^:/]+).*|\1|')
+VAULT_IP=$(getent ahostsv4 "${VAULT_HOST}" | awk 'NR==1 {print $1}')
+if [ -z "${VAULT_IP}" ]; then
+  echo "    [!] Cannot resolve '${VAULT_HOST}'"
+  exit 1
+fi
 kubectl patch deployment argocd-server \
   -n "${ARGOCD_NAMESPACE}" \
-  --type=json \
-  -p='[{
-    "op": "add",
-    "path": "/spec/template/spec/containers/0/args/-",
-    "value": "--insecure"
-  }]'
+  --type merge \
+  -p "{\"spec\": {\"template\": {\"spec\": {\"hostAliases\": [{\"ip\": \"${VAULT_IP}\", \"hostnames\": [\"${VAULT_HOST}\"]}]}}}}"
+kubectl rollout restart deployment/argocd-server -n "${ARGOCD_NAMESPACE}"
 
-kubectl rollout status deployment/argocd-server \
-  -n "${ARGOCD_NAMESPACE}" \
-  --timeout=120s
+# ── 4. Wait for ArgoCD ────────────────────────────────────────────────────────
+echo "    Waiting for all ArgoCD workloads to be ready..."
+for WORKLOAD in $(kubectl get deployment,statefulset -n "${ARGOCD_NAMESPACE}" -o name); do
+  kubectl rollout status "${WORKLOAD}" -n "${ARGOCD_NAMESPACE}" --timeout=300s
+done
 
 # ── 5. NodePort service ───────────────────────────────────────────────────────
 # Expose the ArgoCD server HTTP port (8080) as a NodePort so that

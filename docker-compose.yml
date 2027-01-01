@@ -3,17 +3,15 @@
 # Architecture:
 #   vault   – HashiCorp Vault (dev mode):
 #              • OIDC Identity Provider (browser login to ArgoCD)
-#              • AppRole auth endpoint (machine/client authentication)
-#              • KV secret engine (stores the short-lived ArgoCD API token)
+#              • AppRole auth + KV secret engine (alternative flow, see README)
 #   k3s     – Lightweight Kubernetes that runs ArgoCD
 #   setup   – One-shot container:
 #              • Configures Vault OIDC + AppRole + KV engine
 #              • Installs + configures ArgoCD (OIDC + RBAC)
 #              • Generates a short-lived ArgoCD API token and stores it in Vault KV
 #   client  – One-shot container that demonstrates the dynamic-secret flow:
-#              • Authenticates to Vault via AppRole (no static credentials)
-#              • Reads the ArgoCD API token from Vault KV (the dynamic secret)
-#              • Uses the token to create / update / sync / delete an ArgoCD application
+#              • Logs in to Vault and gets a short-lived OIDC ID token (the dynamic secret)
+#              • Uses the ID token to create / update / sync / delete an ArgoCD application
 #
 # Quick-start:
 #   docker compose up
@@ -66,7 +64,7 @@ services:
     networks:
       - poc-network
     healthcheck:
-      test: ["CMD-SHELL", "k3s kubectl get nodes 2>/dev/null | grep -q ' Ready'"]
+      test: ["CMD-SHELL", "kubectl get nodes 2>/dev/null | grep -q ' Ready'"]
       interval: 15s
       timeout: 10s
       retries: 30
@@ -85,7 +83,9 @@ services:
       VAULT_ADDR: "http://vault:8200"
       VAULT_TOKEN: "root"
       K3S_HOST: "k3s"
-      ARGOCD_VERSION: "v2.9.3"
+      # Must support the Kubernetes version of the k3s image above:
+      # https://argo-cd.readthedocs.io/en/stable/operator-manual/tested-kubernetes-versions/
+      ARGOCD_VERSION: "v3.6.7"
       ARGOCD_NAMESPACE: "argocd"
       # Redirect URI must match what the user's browser resolves.
       # http://localhost:8080 is where ArgoCD is exposed on the host.
@@ -104,8 +104,8 @@ services:
   # Represents any automated system that needs ArgoCD API access.
   # It holds NO static ArgoCD credentials – it fetches a short-lived token
   # from Vault on every run:
-  #   1. AppRole login  → short-lived Vault token
-  #   2. Read Vault KV  → ArgoCD API token (the dynamic secret)
+  #   1. Userpass login → short-lived Vault token
+  #   2. OIDC + PKCE    → short-lived ID token (the dynamic secret)
   #   3. Call ArgoCD    → create / update / sync / delete application
   client:
     image: alpine:3.25
@@ -115,10 +115,8 @@ services:
         condition: service_completed_successfully
     environment:
       VAULT_ADDR: "http://vault:8200"
-      K3S_HOST: "k3s"
       ARGOCD_NAMESPACE: "argocd"
     volumes:
-      - k3s-output:/k3s-output:ro
       - setup-output:/setup-output:ro
       - ./scripts:/scripts:ro
     command: ["/bin/sh", "/scripts/client.sh"]

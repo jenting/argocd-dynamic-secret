@@ -25,9 +25,9 @@ Proof-of-concept Docker Compose environment that demonstrates **dynamic ArgoCD A
 │                                  │                                            │
 │  ┌───────────────────┐   ┌───────┴────────────────────────────────────────┐  │
 │  │  ArgoCD (k3s)     │   │  client container                               │  │
-│  │  :8080 (NodePort) │◄──│  4. POST /api/v1/session  {token: <id_token>}  │  │
+│  │  :8080 (NodePort) │◄──│  4. Authorization: Bearer <id_token>           │  │
 │  │                   │   │     → ArgoCD validates via Vault JWKS           │  │
-│  │                   │◄──│  5. ArgoCD session token → CRUD applications    │  │
+│  │                   │◄──│  5. groups → role:admin → CRUD applications     │  │
 │  └───────────────────┘   └────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -42,18 +42,18 @@ Client                  Vault (OIDC Provider)        ArgoCD
   │                            │                        │
   │── 2. authorize (PKCE) ─────►│                        │
   │   X-Vault-Token: <token>   │                        │
-  │◄── 302 redirect + auth code│                        │
+  │◄── JSON: auth code ────────│                        │
   │                            │                        │
   │── 3. token exchange ────────►│                        │
   │   code + code_verifier     │                        │
   │◄── OIDC ID token (RS256) ──│                        │
   │   claims: groups, email     │                        │
   │                            │                        │
-  │── 4. POST /api/v1/session ──────────────────────────►│
-  │      { token: <id_token> } │  verifies via JWKS     │
-  │◄── ArgoCD session token ─────────────────────────── │
+  │── 4. GET /api/v1/session/userinfo ──────────────────►│
+  │   Bearer: <id_token>       │  verifies via JWKS     │
+  │◄── verified user + groups ───────────────────────── │
   │                            │                        │
-  │── 5. Bearer: session_token ─────────────────────────►│
+  │── 5. Bearer: <id_token> ────────────────────────────►│
   │   create/update/sync/delete application             │
 ```
 
@@ -61,16 +61,16 @@ Client                  Vault (OIDC Provider)        ArgoCD
 
 | Service | Image | Role |
 |---------|-------|------|
-| `vault` | `hashicorp/vault:1.15` | OIDC Identity Provider (dev mode): signing key, scopes, provider endpoint, userpass auth |
-| `k3s` | `rancher/k3s:v1.28.5-k3s1` | Lightweight Kubernetes (runs ArgoCD) |
-| `setup` | `alpine:3.19` | One-shot: configures Vault OIDC + AppRole + KV; installs + patches ArgoCD with OIDC config |
-| `client` | `alpine:3.19` | One-shot: userpass → PKCE OIDC flow → ID token → ArgoCD session → CRUD |
+| `vault` | `hashicorp/vault` | OIDC Identity Provider (dev mode): signing key, scopes, provider endpoint, userpass auth |
+| `k3s` | `rancher/k3s` | Lightweight Kubernetes (runs ArgoCD) |
+| `setup` | `alpine` | One-shot: configures Vault OIDC + AppRole + KV; installs + patches ArgoCD with OIDC config |
+| `client` | `alpine` | One-shot: userpass → PKCE OIDC flow → ID token → ArgoCD CRUD |
 
 ### Why this demonstrates "dynamic secrets"
 
 | Property | Details |
 |----------|---------|
-| **No static ArgoCD credentials** | The client never holds a long-lived ArgoCD token — it obtains a session on every run |
+| **No static ArgoCD credentials** | The client never holds a long-lived ArgoCD token — it obtains a new ID token on every run |
 | **Short-lived ID token** | Vault issues an OIDC ID token with a configurable TTL (default 30 min) — it auto-expires |
 | **Group-based access** | The `groups` claim in the ID token drives ArgoCD RBAC — no static role assignments |
 | **Vault JWKS verification** | ArgoCD fetches Vault's JWKS to verify token signatures — no shared secret required |
@@ -103,7 +103,7 @@ Docker Compose will:
 1. Start **Vault** (dev mode, root token = `root`)
 2. Start **k3s** (Kubernetes)
 3. Run **setup** – configures Vault OIDC provider + AppRole; installs ArgoCD; patches ArgoCD ConfigMaps with Vault OIDC settings
-4. Run **client** – userpass login → PKCE OIDC authorize → ID token (with `groups`) → ArgoCD session → CRUD
+4. Run **client** – userpass login → PKCE OIDC authorize → ID token (with `groups`) → ArgoCD CRUD
 
 Watch progress in real time:
 
@@ -195,9 +195,9 @@ scopes: "[groups]"
 |--------|---------|
 | `scripts/setup.sh` | Master orchestrator; installs kubectl, fixes kubeconfig, calls sub-scripts |
 | `scripts/vault-setup.sh` | Configures Vault OIDC Provider (key → scopes → client → provider → userpass user → entity → group) + AppRole |
-| `scripts/argocd-install.sh` | Installs ArgoCD in k3s, patches argocd-server to run `--insecure`, creates NodePort service |
+| `scripts/argocd-install.sh` | Installs ArgoCD in k3s, sets `server.insecure`, makes `vault` resolvable in argocd-server, creates NodePort service |
 | `scripts/argocd-configure.sh` | Patches `argocd-cm` + `argocd-rbac-cm` with Vault OIDC settings; restarts argocd-server |
-| `scripts/client.sh` | Client: userpass login → PKCE authorize → ID token (groups) → ArgoCD session → create/update/sync/delete |
+| `scripts/client.sh` | Client: userpass login → PKCE authorize → ID token (groups) → ArgoCD create/update/sync/delete |
 
 ---
 
@@ -224,15 +224,15 @@ Common causes:
 - Check that `ARGOCD_REDIRECT_URI` matches the URL you use in the browser
 
 ### Vault token expired
-The root token (`root`) never expires in dev mode. User tokens (`argocd-admin`) have the default lease (32 days in dev mode).
+The root token (`root`) never expires in dev mode. User tokens (`argocd-admin`) expire after 1 hour (`token_ttl` on the userpass user).
 
 ### OIDC ID token expired
 The Vault OIDC ID token has a 30-minute TTL (`id_token_ttl=30m` on the OIDC client). Re-run the client to get a fresh token:
 ```bash
-docker compose stop client && docker compose up client
+docker compose up --no-deps client
 ```
 
-### ArgoCD session creation fails (client Step 6)
+### ArgoCD rejects the ID token (client Step 6)
 - Ensure ArgoCD's `argocd-cm` OIDC config has been applied (re-run `setup`)
 - Check that the `issuer` in `argocd-cm` exactly matches `VAULT_OIDC_ISSUER` in `vault-oidc.env`
 - Verify Vault's JWKS is reachable from ArgoCD: `curl http://vault:8200/v1/identity/oidc/provider/argocd/.well-known/keys`
