@@ -1,0 +1,29 @@
+name: demo
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Starts Vault and k3s, and returns once setup has finished successfully
+      - name: Start the environment
+        run: docker compose up -d
+      - name: Run the client
+        run: |
+          code=$(docker wait client)
+          docker compose logs --no-log-prefix client
+          exit "$code"
+      - name: Show logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 200

@@ -5,7 +5,7 @@
 # Steps:
 #   1.  Create a named signing key (RS256)
 #   2.  Create OIDC scopes: groups, profile, email
-#   3.  Create an assignment that allows all entities
+#   3.  Use the built-in 'allow_all' assignment (any authenticated entity)
 #   4.  Create the OIDC client for ArgoCD (captures client_id + client_secret)
 #   5.  Create the OIDC provider that exposes the discovery endpoint
 #   6.  Enable userpass auth and create a demo user (for browser OIDC login)
@@ -53,7 +53,7 @@ curl -sf -X POST "${VAULT_ADDR}/v1/identity/oidc/scope/groups" \
   -H "Content-Type: application/json" \
   -d '{
     "description": "Groups scope",
-    "template": "{\"groups\": {{identity.entity.groups.names | tojson}}}"
+    "template": "{\"groups\": {{identity.entity.groups.names}}}"
   }' > /dev/null
 
 # profile scope – includes the username
@@ -62,7 +62,7 @@ curl -sf -X POST "${VAULT_ADDR}/v1/identity/oidc/scope/profile" \
   -H "Content-Type: application/json" \
   -d '{
     "description": "Profile scope",
-    "template": "{\"username\": {{identity.entity.name | quote}}}"
+    "template": "{\"username\": {{identity.entity.name}}}"
   }' > /dev/null
 
 # email scope – includes the email metadata field
@@ -71,19 +71,13 @@ curl -sf -X POST "${VAULT_ADDR}/v1/identity/oidc/scope/email" \
   -H "Content-Type: application/json" \
   -d '{
     "description": "Email scope",
-    "template": "{\"email\": {{identity.entity.metadata.email | quote}}}"
+    "template": "{\"email\": {{identity.entity.metadata.email}}}"
   }' > /dev/null
 echo "    [✓] scopes created (groups, profile, email)"
 
-# ── 3. Assignment (allow all entities) ───────────────────────────────────────
-curl -sf -X POST "${VAULT_ADDR}/v1/identity/oidc/assignment/allow-all" \
-  -H "X-Vault-Token: ${VAULT_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "entity_ids": ["*"],
-    "group_ids": ["*"]
-  }' > /dev/null
-echo "    [✓] assignment 'allow-all' created"
+# ── 3. Assignment ─────────────────────────────────────────────────────────────
+# Vault's built-in 'allow_all' assignment is used below. A custom assignment with
+# "*" does not work as a wildcard: Vault rejects every user with access_denied.
 
 # ── 4. OIDC client for ArgoCD ─────────────────────────────────────────────────
 curl -sf -X POST "${VAULT_ADDR}/v1/identity/oidc/client/argocd" \
@@ -91,7 +85,7 @@ curl -sf -X POST "${VAULT_ADDR}/v1/identity/oidc/client/argocd" \
   -H "Content-Type: application/json" \
   -d "{
     \"redirect_uris\": [\"${ARGOCD_REDIRECT_URI}\"],
-    \"assignments\": [\"allow-all\"],
+    \"assignments\": [\"allow_all\"],
     \"key\": \"argocd-key\",
     \"id_token_ttl\": \"30m\",
     \"access_token_ttl\": \"1h\"
@@ -104,11 +98,14 @@ CLIENT_RESP=$(curl -sf "${VAULT_ADDR}/v1/identity/oidc/client/argocd" \
 CLIENT_ID=$(echo "${CLIENT_RESP}" | jq -r '.data.client_id')
 CLIENT_SECRET=$(echo "${CLIENT_RESP}" | jq -r '.data.client_secret')
 
+# The issuer must be set: it defaults to Vault's listen address (0.0.0.0), which
+# ArgoCD cannot reach and which would not match its configured issuer.
 # ── 5. OIDC provider ──────────────────────────────────────────────────────────
 curl -sf -X POST "${VAULT_ADDR}/v1/identity/oidc/provider/argocd" \
   -H "X-Vault-Token: ${VAULT_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "{
+    \"issuer\": \"${VAULT_ADDR}\",
     \"allowed_client_ids\": [\"${CLIENT_ID}\"],
     \"scopes_supported\": [\"groups\", \"profile\", \"email\"]
   }" > /dev/null
@@ -136,18 +133,21 @@ curl -sf -X POST "${VAULT_ADDR}/v1/sys/policies/acl/argocd-user" \
 curl -sf -X POST "${VAULT_ADDR}/v1/auth/userpass/users/argocd-admin" \
   -H "X-Vault-Token: ${VAULT_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"password": "password", "policies": "default,argocd-user"}' > /dev/null
+  -d '{"password": "password", "policies": "default,argocd-user", "token_ttl": "1h"}' > /dev/null
 echo "    [✓] userpass user 'argocd-admin' created (password: password)"
 
 # ── 7. Identity entity + alias ────────────────────────────────────────────────
-ENTITY_RESP=$(curl -sf -X POST "${VAULT_ADDR}/v1/identity/entity" \
+curl -sf -X POST "${VAULT_ADDR}/v1/identity/entity" \
   -H "X-Vault-Token: ${VAULT_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "argocd-admin",
     "metadata": {"email": "admin@example.com"},
     "policies": ["default", "argocd-user"]
-  }')
+  }' > /dev/null
+# Read the ID back: Vault returns no body when the entity already exists (re-run)
+ENTITY_RESP=$(curl -sf "${VAULT_ADDR}/v1/identity/entity/name/argocd-admin" \
+  -H "X-Vault-Token: ${VAULT_TOKEN}")
 ENTITY_ID=$(echo "${ENTITY_RESP}" | jq -r '.data.id')
 
 # Get the accessor for the userpass mount
@@ -166,7 +166,7 @@ curl -sf -X POST "${VAULT_ADDR}/v1/identity/entity-alias" \
 echo "    [✓] identity entity 'argocd-admin' created (id: ${ENTITY_ID})"
 
 # ── 8. Admin group ────────────────────────────────────────────────────────────
-GROUP_RESP=$(curl -sf -X POST "${VAULT_ADDR}/v1/identity/group" \
+curl -sf -X POST "${VAULT_ADDR}/v1/identity/group" \
   -H "X-Vault-Token: ${VAULT_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "{
@@ -174,7 +174,9 @@ GROUP_RESP=$(curl -sf -X POST "${VAULT_ADDR}/v1/identity/group" \
     \"type\": \"internal\",
     \"member_entity_ids\": [\"${ENTITY_ID}\"],
     \"metadata\": {\"description\": \"ArgoCD admin users\"}
-  }")
+  }" > /dev/null
+GROUP_RESP=$(curl -sf "${VAULT_ADDR}/v1/identity/group/name/argocd-admins" \
+  -H "X-Vault-Token: ${VAULT_TOKEN}")
 GROUP_ID=$(echo "${GROUP_RESP}" | jq -r '.data.id')
 echo "    [✓] group 'argocd-admins' created (id: ${GROUP_ID})"
 
